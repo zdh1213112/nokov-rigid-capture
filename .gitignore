@@ -30,3 +30,5 @@ Thumbs.db
 /outputs/
 /vendor/nokov_python_sdk/*
 !/vendor/nokov_python_sdk/README.md
+# Required runtime dependency shipped with the source checkout.
+!/vendor/nokov_python_sdk/nokovpy-3.0.1-py3-none-any.whl

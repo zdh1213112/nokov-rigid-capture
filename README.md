@@ -11,8 +11,10 @@
 - **真实采集**：NOKOV 系统、已完成现场标定的 XINGYING、已定义并启用的刚体，以及匹配版本的厂家 `nokovpy` wheel。
 - **Python**：64 位 Python 3.10 或更新版本；本机已验证 Python 3.10 + Linux x86-64。
 - **网络**：采集电脑能访问 XINGYING 主机，广播网卡与采集电脑处于可通信网段。
-- **SDK**：向 NOKOV 获取 `nokovpy-3.0.1-py3-none-any.whl` 或与现场软件匹配的版本。
-  SDK 二进制单独提供，Git 克隆不包含 SDK、XINGYING 安装程序、现场标定和真实采集数据。
+- **SDK**：源码仓库已包含必需的 `vendor/nokov_python_sdk/nokovpy-3.0.1-py3-none-any.whl`，
+  普通 Git 克隆即可获得，不需要另找下载地址或安装 Git LFS。
+  如果现场 XINGYING 要求其他 SDK 版本，可向厂家获取匹配的 wheel 并指定其路径。
+  XINGYING 安装程序、现场标定和真实采集数据仍由现场准备。
 
 没有设备或 SDK，也能直接运行第 4 节的演示，验证代码与输出格式。
 
@@ -22,8 +24,8 @@
 git clone https://github.com/zdh1213112/nokov-rigid-capture.git
 cd nokov-rigid-capture
 
-# 二选一：传入厂家 wheel 的实际路径，或先将其复制到 vendor/nokov_python_sdk/
-./tools/setup_nokov_linux.sh /path/to/nokovpy-3.0.1-py3-none-any.whl
+# 默认直接使用仓库附带的 SDK，无需额外文件
+./tools/setup_nokov_linux.sh
 source .venv/bin/activate
 ```
 
@@ -35,7 +37,7 @@ source .venv/bin/activate
 ```bash
 conda env create -f environment.yml
 conda activate nokov-rigid-capture
-python -m pip install /path/to/nokovpy-3.0.1-py3-none-any.whl
+python -m pip install vendor/nokov_python_sdk/nokovpy-3.0.1-py3-none-any.whl
 ```
 
 在已经安装 SDK 的 Python/Conda 环境里，可以直接运行后续命令。
@@ -109,7 +111,7 @@ Windows PowerShell：
 git clone https://github.com/zdh1213112/nokov-rigid-capture.git
 cd nokov-rigid-capture
 py -3.10 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install C:\SDK\nokovpy-3.0.1-py3-none-any.whl
+.\.venv\Scripts\python.exe -m pip install .\vendor\nokov_python_sdk\nokovpy-3.0.1-py3-none-any.whl
 .\.venv\Scripts\python.exe capture.py doctor --skip-live
 .\.venv\Scripts\python.exe capture.py list --server 10.1.1.198
 .\.venv\Scripts\python.exe capture.py capture --session test_001 --server 10.1.1.198 --rigid-body pico_hmd --duration 30
@@ -213,6 +215,7 @@ SDK CSV 与 XINGYING 的 CAP 录制独立；需要 CAP 时应在 XINGYING 中另
 
 ## 8. 发布到 GitHub
 
-发布步骤见 [docs/publishing.md](docs/publishing.md)。默认忽略真实采集数据、本地环境和 SDK 二进制。
+发布步骤见 [docs/publishing.md](docs/publishing.md)。默认忽略真实采集数据、本地环境和其他二进制；
+真实采集必需的指定 SDK wheel 已明确加入 Git 跟踪。
 
 项目代码使用 [MIT License](LICENSE)。NOKOV SDK 和 XINGYING 遵循各自条款。

@@ -37,16 +37,36 @@ git status --short
 git ls-files
 ```
 
-被跟踪文件应只有源码、脚本、文档、许可证和 CI 配置。
-厂家 SDK、本地虚拟环境、现场标定和真实采集数据由 `.gitignore` 排除。
+被跟踪文件包含源码、脚本、文档、许可证、CI 配置和真实采集必需的指定 SDK wheel：
+
+```bash
+git ls-files --error-unmatch vendor/nokov_python_sdk/nokovpy-3.0.1-py3-none-any.whl
+```
+
+这条命令必须成功，不能只检查 wheel 是否存在于自己的磁盘上。
+指定 wheel 采用普通 Git 跟踪，不需要 Git LFS。其他 SDK/安装包、本地虚拟环境、
+现场标定和真实采集数据仍由 `.gitignore` 排除。
 若用自定义 `--output` 指向其他项目内目录，需将该目录加入 `.gitignore` 后再提交。
 
 ## 给接收方的交接内容
 
 1. 已发布的 GitHub 仓库地址。
-2. 与现场 XINGYING 匹配的 SDK 获取方式/厂家 wheel。
+2. 仓库已包含的 SDK wheel；如果现场要求其他版本，再提供匹配版本。
 3. XINGYING 主机 IP、现场软件版本，以及 `list` 输出中的刚体名称。
 4. 现场的坐标系和长度单位约定。
 
 接收方按根 README 的 Linux 或 Windows 步骤执行。
 项目内不需要原来的 `nokov_ego_hand_validation` 目录、手部模型、PICO 服务或实验数据。
+
+## 已经克隆旧版、缺少 SDK 时
+
+发布本次修复后，接收方在项目根目录执行：
+
+```bash
+git pull --ff-only
+./tools/setup_nokov_linux.sh
+./tools/check_nokov_linux_environment.sh --skip-live
+```
+
+也可由维护者直接交付仓库中的 `vendor/nokov_python_sdk/nokovpy-3.0.1-py3-none-any.whl`。
+不要重新打包已安装的 `site-packages` 目录来冒充厂家 wheel；本项目保留原始文件及 SHA-256。
