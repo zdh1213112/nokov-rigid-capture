@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nokov-rigid-capture"
+version = "0.1.0"
+description = "Standalone NOKOV rigid-body pose recorder for Linux and Windows"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "zdh1213112"}]
+dependencies = []
+
+[project.scripts]
+nokov-capture = "nokov_capture.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["nokov_capture*"]
