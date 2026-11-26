@@ -110,17 +110,34 @@ def read_descriptions(client: Any, sdk: Any) -> dict:
     result = client.PyGetDataDescriptions(pointer)
     if result != 0 or not pointer:
         raise RuntimeError(f"Cannot read asset descriptions: SDK code {result}")
-    bodies = {}
+    bodies, marker_sets, skeletons = {}, {}, {}
+    descriptor_counts = {}
     frame_rate = None
     for index in range(pointer.contents.nDataDescriptions):
         description = pointer.contents.arrDataDescriptions[index]
         kind = int(description.type)
-        if kind == sdk.DataDescriptors.Descriptor_RigidBody.value:
+        descriptor_counts[kind] = descriptor_counts.get(kind, 0) + 1
+        if kind == sdk.DataDescriptors.Descriptor_MarkerSet.value:
+            value = description.Data.MarkerSetDescription.contents
+            marker_sets[decode_name(value.szName)] = [
+                decode_name(value.szMarkerNames[i]) for i in range(value.nMarkers)
+            ]
+        elif kind == sdk.DataDescriptors.Descriptor_RigidBody.value:
             value = description.Data.RigidBodyDescription.contents
             bodies[int(value.ID)] = decode_name(value.szName)
+        elif kind == sdk.DataDescriptors.Descriptor_Skeleton.value:
+            value = description.Data.SkeletonDescription.contents
+            skeletons[int(value.skeletonID)] = {
+                "name": decode_name(value.szName),
+                "segments": {int(value.RigidBodies[i].ID): decode_name(value.RigidBodies[i].szName)
+                             for i in range(value.nRigidBodies)},
+                "parent_ids": {int(value.RigidBodies[i].ID): int(value.RigidBodies[i].parentID)
+                               for i in range(value.nRigidBodies)},
+            }
         elif kind == sdk.DataDescriptors.Descriptor_Param.value:
             frame_rate = int(description.Data.DataParam.contents.nFrameRate)
-    return {"rigid_bodies": bodies, "frame_rate_hz": frame_rate}
+    return {"rigid_bodies": bodies, "marker_sets": marker_sets, "skeletons": skeletons,
+            "frame_rate_hz": frame_rate, "descriptor_counts": descriptor_counts}
 
 
 class LiveSource:

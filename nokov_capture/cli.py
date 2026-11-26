@@ -50,7 +50,7 @@ def positive_int(value: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Record NOKOV rigid-body poses to CSV.")
+    parser = argparse.ArgumentParser(description="Record NOKOV rigid bodies or hand-model data to CSV.")
     parser.add_argument("--version", action="version", version=__version__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     for command, help_text in (
@@ -70,8 +70,14 @@ def build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--output-root", type=Path, default=Path("sessions"))
             sub.add_argument("--rigid-body", "--head-rigidbody", action="append", default=[], metavar="NAME",
                              help="exact body name; repeat to select several; omitted = all described bodies")
-            sub.add_argument("--mode", choices=("rigid", "multi-rigid"),
-                             help="compatibility with the original Linux command; both capture rigid bodies")
+            sub.add_argument("--mode", choices=("rigid", "multi-rigid", "hand", "mixed"),
+                             help="rigid/multi-rigid: standalone bodies; hand: hand models; mixed: both in the same frames")
+            sub.add_argument("--hand-markerset", action="append", default=[], metavar="NAME",
+                             help="exact hand MarkerSet name; repeat; use --mode mixed to also record rigid bodies")
+            sub.add_argument("--skeleton", action="append", default=[], metavar="NAME",
+                             help="hand mode: select skeletons explicitly; default matches selected MarkerSet names")
+            sub.add_argument("--expected-hand-markers", type=positive_int, default=24,
+                             help="required marker count per hand MarkerSet (default: %(default)s)")
             sub.add_argument("--duration", type=nonnegative, default=0.0, help="seconds; 0 = until Ctrl+C (default)")
             sub.add_argument("--start-delay", type=nonnegative, default=0.0)
             sub.add_argument("--queue-size", type=positive_int, default=1024)
@@ -91,8 +97,23 @@ def build_parser() -> argparse.ArgumentParser:
 def make_source(args: argparse.Namespace):
     if args.simulate:
         names = list(dict.fromkeys(getattr(args, "rigid_body", [])))
-        return SimulatedSource(names, getattr(args, "rate", 100.0))
+        hand_names = None
+        if getattr(args, "mode", None) in ("hand", "mixed") or getattr(args, "hand_markerset", []):
+            hand_names = args.hand_markerset or ["left_hand"]
+        return SimulatedSource(names, getattr(args, "rate", 100.0), hand_names,
+                               include_rigids=getattr(args, "mode", None) == "mixed")
     return LiveSource(args.server, args.sdk_wheel, args.multicast_address)
+
+
+def has_assets(descriptions: dict) -> bool:
+    return any(descriptions.get(key) for key in ("rigid_bodies", "marker_sets", "skeletons"))
+
+
+def print_hand_hint(descriptions: dict) -> None:
+    if not descriptions["rigid_bodies"] and descriptions.get("marker_sets"):
+        name = next(iter(descriptions["marker_sets"]))
+        print("[INFO] This scene contains MarkerSets/skeletons and no standalone rigid bodies.")
+        print("[INFO] Capture the hand model with --mode hand --hand-markerset " + json.dumps(name, ensure_ascii=False))
 
 
 def run_list(args: argparse.Namespace) -> int:
@@ -104,8 +125,9 @@ def run_list(args: argparse.Namespace) -> int:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             write_json(args.output, descriptions)
             print(f"Saved: {args.output.resolve()}")
-        if not descriptions["rigid_bodies"]:
-            raise RuntimeError("No rigid bodies are described. Create/enable rigid bodies in XINGYING first.")
+        if not has_assets(descriptions):
+            raise RuntimeError("No rigid bodies, MarkerSets or skeletons are described. Open/enable an asset in XINGYING first.")
+        print_hand_hint(descriptions)
         return 0
     finally:
         source.close()
@@ -126,15 +148,36 @@ def run_doctor(args: argparse.Namespace) -> int:
         return 0
     source = make_source(args)
     received = threading.Event()
+    stream = {"received_frames": 0, "last_frame_no": None, "max_asset_counts": {
+        "marker_sets": 0, "rigid_bodies": 0, "skeletons": 0,
+    }}
+    stream_lock = threading.Lock()
+
+    def observe(frame):
+        with stream_lock:
+            stream["received_frames"] += 1
+            stream["last_frame_no"] = int(frame.iFrame)
+            for key, field in (("marker_sets", "nMarkerSets"), ("rigid_bodies", "nRigidBodies"),
+                               ("skeletons", "nSkeletons")):
+                stream["max_asset_counts"][key] = max(stream["max_asset_counts"][key], int(getattr(frame, field)))
+        received.set()
+
     try:
-        descriptions = source.connect(lambda _frame: received.set())
+        descriptions = source.connect(observe)
         source.start()
         print(json.dumps(descriptions, ensure_ascii=False, indent=2))
         if not received.wait(args.stream_timeout):
             raise RuntimeError(STREAM_HINT)
         print("[OK] Connected and received a mocap frame.")
-        if not descriptions["rigid_bodies"]:
-            raise RuntimeError("Streaming works, but no rigid bodies are described.")
+        with stream_lock:
+            print(json.dumps({"stream": stream}, ensure_ascii=False, indent=2))
+            active = any(descriptions.get(key) and stream["max_asset_counts"][key]
+                         for key in stream["max_asset_counts"])
+        if not has_assets(descriptions):
+            raise RuntimeError("Streaming works, but no rigid bodies, MarkerSets or skeletons are described.")
+        if not active:
+            raise RuntimeError("Frames arrived, but no described asset was present in the observed frames. Check XINGYING Live/Play.")
+        print_hand_hint(descriptions)
         return 0
     finally:
         source.close()
@@ -153,8 +196,14 @@ def run_capture(args: argparse.Namespace) -> int:
     output = output_directory(args)
     if output.exists() and any(output.iterdir()):
         raise RuntimeError(f"Output is not empty: {output}. Choose a new session.")
-    if any(not name.strip() for name in args.rigid_body):
-        raise ValueError("Rigid-body names must not be empty.")
+    if any(not name.strip() for name in (*args.rigid_body, *args.hand_markerset, *args.skeleton)):
+        raise ValueError("Asset names must not be empty.")
+    mixed_mode = args.mode == "mixed"
+    hand_mode = args.mode in ("hand", "mixed") or bool(args.hand_markerset)
+    if hand_mode and not mixed_mode and (args.rigid_body or args.mode in ("rigid", "multi-rigid")):
+        raise ValueError("To capture hand models and standalone rigid bodies together, use --mode mixed.")
+    if args.skeleton and not hand_mode:
+        raise ValueError("--skeleton requires --mode hand or --hand-markerset.")
     recorder = Recorder(args.queue_size, not args.no_markers)
     source = make_source(args)
     try:
@@ -164,13 +213,42 @@ def run_capture(args: argparse.Namespace) -> int:
         missing = [name for name in requested if name not in recorder.names.values()]
         if missing:
             raise RuntimeError(f"Rigid bodies not found: {missing}. Available: {list(recorder.names.values())}. Run 'list' first.")
-        recorder.selected = {key for key, name in recorder.names.items() if not requested or name in requested}
-        if not recorder.selected:
-            raise RuntimeError("No rigid bodies available. Create/enable rigid bodies in XINGYING first.")
+        if hand_mode:
+            available_sets = descriptions.get("marker_sets", {})
+            requested_sets = list(dict.fromkeys(args.hand_markerset)) or [
+                name for name in available_sets if not mixed_mode or name not in recorder.names.values()
+            ]
+            missing = [name for name in requested_sets if name not in available_sets]
+            if missing:
+                raise RuntimeError(f"Hand MarkerSets not found: {missing}. Available: {list(available_sets)}")
+            if not requested_sets:
+                raise RuntimeError("No hand MarkerSets available. Create/enable a hand model in XINGYING first.")
+            recorder.marker_sets = {name: available_sets[name] for name in requested_sets}
+            for name, markers in recorder.marker_sets.items():
+                if len(markers) != args.expected_hand_markers:
+                    raise RuntimeError(f"MarkerSet {name!r} describes {len(markers)} markers; expected {args.expected_hand_markers}.")
+            available_skeletons = descriptions.get("skeletons", {})
+            requested_skeletons = set(args.skeleton)
+            missing = requested_skeletons - {value["name"] for value in available_skeletons.values()}
+            if missing:
+                raise RuntimeError(f"Skeletons not found: {sorted(missing)}")
+            skeleton_names = requested_skeletons or set(requested_sets)
+            recorder.skeletons = {key: value for key, value in available_skeletons.items()
+                                  if value["name"] in skeleton_names}
+            print("Selected hand MarkerSets: " + ", ".join(recorder.marker_sets))
+            print("Selected skeletons: " + (", ".join(value["name"] for value in recorder.skeletons.values()) or "none (MarkerSet data only)"))
+        if not hand_mode or mixed_mode:
+            recorder.selected = {key for key, name in recorder.names.items() if not requested or name in requested}
+            if not recorder.selected:
+                print_hand_hint(descriptions)
+                if mixed_mode:
+                    raise RuntimeError("Mixed mode requires standalone rigid bodies and hand MarkerSets in the same XINGYING scene. Create/enable a rigid body first; run 'list' to check asset names.")
+                raise RuntimeError("No standalone rigid bodies available. For a hand model use --mode hand --hand-markerset NAME.")
         selected_names = [name for key, name in recorder.names.items() if key in recorder.selected]
         if args.simulate:
             print("[SIMULATION] Synthetic data; this is not a hardware capture.")
-        print(f"Selected rigid bodies: {', '.join(selected_names)}")
+        if selected_names:
+            print(f"Selected rigid bodies: {', '.join(selected_names)}")
         if args.start_delay:
             print(f"Starting in {args.start_delay:g} seconds...")
             time.sleep(args.start_delay)
@@ -197,6 +275,12 @@ def record_connected(args, source, recorder, descriptions, selected_names, outpu
         "device_timestamp_unit": "unknown; preserved as raw SDK integer",
         "hardware_synchronized": False,
         "selected_rigid_bodies": selected_names,
+        "capture_mode": ("mixed" if recorder.marker_sets and recorder.selected
+                         else "hand" if recorder.marker_sets else "rigid"),
+        "selected_hand_markersets": list(recorder.marker_sets),
+        "selected_skeletons": [value["name"] for value in recorder.skeletons.values()],
+        "expected_hand_markers": args.expected_hand_markers if recorder.marker_sets else None,
+        "skeleton_coordinate_frame": "XINGYING SDK global/local setting; not inferred or converted",
         "frame_rate_hz_from_description": descriptions["frame_rate_hz"],
         "requested_duration_s": args.duration, "queue_size": args.queue_size,
         "include_rigid_markers": not args.no_markers,
@@ -262,26 +346,36 @@ def record_connected(args, source, recorder, descriptions, selected_names, outpu
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
         absent = [name for name in selected_names if not writer.body_rows.get(name)]
+        absent_sets = [name for name in recorder.marker_sets if not writer.marker_set_rows.get(name)]
+        absent_skeletons = [value["name"] for value in recorder.skeletons.values()
+                            if not writer.skeleton_rows.get(value["name"])]
         if writer.error:
             error = error or f"CSV writer failed: {writer.error}"
         elif not writer.counts["frames"]:
             error = error or "No frames were recorded. " + STREAM_HINT
         elif absent:
             error = error or f"No pose rows were recorded for selected bodies: {absent}"
+        elif absent_sets or absent_skeletons:
+            error = error or f"No rows for selected MarkerSets: {absent_sets}; skeletons: {absent_skeletons}"
         warnings = bool(recorder.stats["queue_dropped_frames"] or recorder.stats["source_frame_gaps"]
-                        or recorder.stats["frame_number_resets"] or any(writer.invalid_rows.values()))
+                        or recorder.stats["frame_number_resets"] or any(writer.invalid_rows.values())
+                        or any(writer.invalid_marker_rows.values()) or any(writer.invalid_segment_rows.values()))
         metadata.update({
             "status": "failed" if error else "completed_with_warnings" if warnings else "complete",
             "stop_reason": reason, "error": error, "ended_unix_ns": ended_unix_ns,
             "duration_s": (ended_perf_ns - started_perf_ns) / 1e9,
             "rows": writer.counts, "rigid_body_rows": writer.body_rows,
             "invalid_numeric_rows": writer.invalid_rows, **recorder.stats,
+            "marker_set_rows": writer.marker_set_rows, "skeleton_rows": writer.skeleton_rows,
+            "invalid_marker_rows": writer.invalid_marker_rows,
+            "invalid_segment_rows": writer.invalid_segment_rows,
         })
         try:
             write_json(metadata_path, metadata)
         finally:
             lock_path.unlink(missing_ok=True)
-    print(f"Status: {metadata['status']} | frames={writer.counts['frames']} | poses={writer.counts['rigid_bodies']}")
+    print(f"Status: {metadata['status']} | frames={writer.counts['frames']} | poses={writer.counts['rigid_bodies']} "
+          f"| hand_markers={writer.counts['markers']} | skeleton_segments={writer.counts['skeleton_segments']}")
     print(f"Metadata: {metadata_path}")
     if error:
         print(f"[FAIL] {error}", file=sys.stderr)

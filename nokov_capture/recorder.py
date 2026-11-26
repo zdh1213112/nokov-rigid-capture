@@ -12,12 +12,15 @@ import threading
 import time
 from typing import Any
 
+from .sdk import decode_name
+
 
 FRAME_FIELDS = (
     "frame_no", "device_timestamp_raw", "timecode", "timecode_subframe",
     "receive_perf_ns", "receive_unix_ns", "sdk_latency_s", "marker_set_count",
     "rigid_body_count", "skeleton_count", "unidentified_marker_count",
     "recorded_rigid_body_count",
+    "recorded_marker_count", "recorded_skeleton_segment_count",
 )
 RIGID_FIELDS = (
     "frame_no", "device_timestamp_raw", "receive_perf_ns", "receive_unix_ns",
@@ -29,10 +32,23 @@ MARKER_FIELDS = (
     "rigid_body_id", "rigid_body_name", "marker_index", "marker_id", "valid",
     "x_mm", "y_mm", "z_mm", "size_mm",
 )
+HAND_MARKER_FIELDS = (
+    "frame_no", "device_timestamp_raw", "receive_perf_ns", "receive_unix_ns",
+    "sdk_latency_s", "markerset_name", "marker_index", "marker_name", "valid",
+    "x_mm", "y_mm", "z_mm",
+)
+SKELETON_FIELDS = (
+    "frame_no", "device_timestamp_raw", "receive_perf_ns", "receive_unix_ns",
+    "sdk_latency_s", "skeleton_id", "skeleton_name", "segment_id", "segment_name",
+    "segment_parent_id", "valid_numeric", "x_mm", "y_mm", "z_mm",
+    "qx", "qy", "qz", "qw", "mean_error", "params",
+)
 CSV_FILES = {
     "frames": ("nokov_frames.csv", FRAME_FIELDS),
     "rigid_bodies": ("nokov_rigid_bodies.csv", RIGID_FIELDS),
     "rigid_markers": ("nokov_rigid_body_markers.csv", MARKER_FIELDS),
+    "markers": ("nokov_markers.csv", HAND_MARKER_FIELDS),
+    "skeleton_segments": ("nokov_skeleton_segments.csv", SKELETON_FIELDS),
 }
 STOP = object()
 
@@ -50,7 +66,8 @@ def valid_pose(values: tuple) -> bool:
 
 
 def snapshot_frame(frame: Any, names: dict[int, str], selected: set[int],
-                   include_markers: bool = True) -> dict:
+                   include_markers: bool = True, marker_sets: dict | None = None,
+                   skeletons: dict | None = None) -> dict:
     common = {
         "frame_no": int(frame.iFrame),
         "device_timestamp_raw": int(frame.iTimeStamp),
@@ -84,6 +101,44 @@ def snapshot_frame(frame: Any, names: dict[int, str], selected: set[int],
                     "x_mm": point[0], "y_mm": point[1], "z_mm": point[2],
                     "size_mm": float(body.MarkerSizes[marker_index]) if body.MarkerSizes else "",
                 })
+    hand_rows, skeleton_rows = [], []
+    if marker_sets:
+        for index in range(int(frame.nMarkerSets)):
+            marker_set = frame.MocapData[index]
+            name = decode_name(marker_set.szName)
+            if name not in marker_sets or not marker_set.Markers:
+                continue
+            marker_names = marker_sets[name]
+            for marker_index in range(int(marker_set.nMarkers)):
+                point = tuple(float(marker_set.Markers[marker_index][axis]) for axis in range(3))
+                hand_rows.append({
+                    **common, "markerset_name": name, "marker_index": marker_index,
+                    "marker_name": (marker_names[marker_index] if marker_index < len(marker_names)
+                                    else f"marker_{marker_index:02d}"),
+                    "valid": int(valid_position(point)),
+                    "x_mm": point[0], "y_mm": point[1], "z_mm": point[2],
+                })
+    if skeletons:
+        for index in range(int(frame.nSkeletons)):
+            skeleton = frame.Skeletons[index]
+            skeleton_id = int(skeleton.skeletonID)
+            if skeleton_id not in skeletons:
+                continue
+            description = skeletons[skeleton_id]
+            for segment_index in range(int(skeleton.nRigidBodies)):
+                segment = skeleton.RigidBodyData[segment_index]
+                segment_id = int(segment.ID)
+                values = tuple(float(getattr(segment, key))
+                               for key in ("x", "y", "z", "qx", "qy", "qz", "qw"))
+                skeleton_rows.append({
+                    **common, "skeleton_id": skeleton_id, "skeleton_name": description["name"],
+                    "segment_id": segment_id,
+                    "segment_name": description["segments"].get(segment_id, f"id:{segment_id}"),
+                    "segment_parent_id": description.get("parent_ids", {}).get(segment_id, ""),
+                    "valid_numeric": int(valid_pose(values)),
+                    **dict(zip(("x_mm", "y_mm", "z_mm", "qx", "qy", "qz", "qw"), values)),
+                    "mean_error": float(segment.MeanError), "params": int(segment.params),
+                })
     return {
         "frames": [{
             **common, "timecode": int(frame.Timecode),
@@ -93,8 +148,11 @@ def snapshot_frame(frame: Any, names: dict[int, str], selected: set[int],
             "skeleton_count": int(frame.nSkeletons),
             "unidentified_marker_count": int(frame.nOtherMarkers),
             "recorded_rigid_body_count": len(rigid_rows),
+            "recorded_marker_count": len(hand_rows),
+            "recorded_skeleton_segment_count": len(skeleton_rows),
         }],
         "rigid_bodies": rigid_rows, "rigid_markers": marker_rows,
+        "markers": hand_rows, "skeleton_segments": skeleton_rows,
     }
 
 
@@ -127,6 +185,10 @@ class CsvWriter(threading.Thread):
         self.counts = dict.fromkeys(CSV_FILES, 0)
         self.body_rows: dict[str, int] = {}
         self.invalid_rows: dict[str, int] = {}
+        self.marker_set_rows: dict[str, int] = {}
+        self.skeleton_rows: dict[str, int] = {}
+        self.invalid_marker_rows: dict[str, int] = {}
+        self.invalid_segment_rows: dict[str, int] = {}
 
     def run(self) -> None:
         try:
@@ -155,6 +217,14 @@ class CsvWriter(threading.Thread):
                             name = row["rigid_body_name"]
                             self.body_rows[name] = self.body_rows.get(name, 0) + 1
                             self.invalid_rows[name] = self.invalid_rows.get(name, 0) + (1 - row["valid_numeric"])
+                        for key, name_field, valid_field, counts, invalid in (
+                            ("markers", "markerset_name", "valid", self.marker_set_rows, self.invalid_marker_rows),
+                            ("skeleton_segments", "skeleton_name", "valid_numeric", self.skeleton_rows, self.invalid_segment_rows),
+                        ):
+                            for row in packet[key]:
+                                name = row[name_field]
+                                counts[name] = counts.get(name, 0) + 1
+                                invalid[name] = invalid.get(name, 0) + (1 - row[valid_field])
                     if time.monotonic() - last_flush >= self.flush_interval:
                         for stream in streams.values():
                             stream.flush()
@@ -171,6 +241,8 @@ class Recorder:
         self.include_markers = include_markers
         self.names: dict[int, str] = {}
         self.selected: set[int] = set()
+        self.marker_sets: dict[str, list[str]] = {}
+        self.skeletons: dict[int, dict] = {}
         self.accepting = False
         self.lock = threading.Lock()
         self.previous_frame: int | None = None
@@ -200,7 +272,8 @@ class Recorder:
                     self.stats["frame_number_resets"] += int(delta < 0)
                 self.previous_frame = frame_no
                 self.stats["received_frames"] += 1
-                packet = snapshot_frame(frame, self.names, self.selected, self.include_markers)
+                packet = snapshot_frame(frame, self.names, self.selected, self.include_markers,
+                                        self.marker_sets, self.skeletons)
                 try:
                     self.packets.put_nowait(packet)
                     self.stats["enqueued_frames"] += 1
